@@ -41,6 +41,11 @@ pub struct Frame {
     pub bayer: Option<String>,
     /// When the exposure started, from the file: "2026-11-18T21:30:05".
     pub date: Option<String>,
+    /// The exposure in seconds, from the file.
+    pub exptime: Option<f64>,
+    /// How many pictures were added up into this one: 1, or more for a
+    /// saved stack.
+    pub combined: usize,
     pub min: f64,
     pub max: f64,
     pub median: f64,
@@ -48,6 +53,8 @@ pub struct Frame {
     span: f64,
     stretch: Vec<Stretch>,
     pub stars: usize,
+    /// The stars' centres on the grid and their light, brightest first.
+    pub spots: Vec<(f64, f64, f64)>,
     /// Half-flux radius in pixels: half a star's light falls inside it.
     /// Smaller is sharper, so focusing is making this number small.
     pub hfr: Option<f64>,
@@ -171,6 +178,8 @@ impl Frame {
         }
         let bayer = key.get("BAYERPAT").filter(|p| planes == 1 && ["RGGB", "BGGR", "GRBG", "GBRG"].contains(&p.as_str())).cloned();
         let date = key.get("DATE-OBS").map(|d| d.chars().take(19).collect());
+        let exptime = key.get("EXPTIME").and_then(|v| v.parse::<f64>().ok()).filter(|t| *t > 0.0);
+        let combined = int("NCOMBINE").filter(|n| *n > 1).unwrap_or(1) as usize;
         let mut f = Frame {
             w,
             h,
@@ -181,6 +190,8 @@ impl Frame {
             planes,
             bayer,
             date,
+            exptime,
+            combined,
             bytes,
             min: 0.0,
             max: 0.0,
@@ -189,6 +200,7 @@ impl Frame {
             span: 1.0,
             stretch: Vec::new(),
             stars: 0,
+            spots: Vec::new(),
             hfr: None,
         };
         f.measure();
@@ -223,7 +235,7 @@ impl Frame {
 
     /// The picture's own grid: a raw colour sensor is read in squares of
     /// 2 × 2 pixels, one colour pixel each.
-    fn grid(&self) -> (usize, usize) {
+    pub fn grid(&self) -> (usize, usize) {
         if self.bayer.is_some() { (self.w / 2, self.h / 2) } else { (self.w, self.h) }
     }
 
@@ -249,6 +261,15 @@ impl Frame {
                 sum / n
             }
         }
+    }
+
+    /// Colour `ch` at every grid point, row by row.
+    pub fn plane(&self, ch: usize) -> Vec<f32> {
+        let (gw, gh) = self.grid();
+        if let Some(px) = self.raw16().filter(|_| self.colours() == 1) {
+            return px.map(|v| (self.bzero + self.bscale * v as f64) as f32).collect();
+        }
+        (0..gw * gh).map(|k| self.value(k % gw, k / gw, ch) as f32).collect()
     }
 
     /// Colour `ch` added up over a box of grid points. A one-colour
@@ -364,6 +385,7 @@ impl Frame {
         peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut kept: Vec<(usize, usize)> = Vec::new();
         let mut hfrs = Vec::new();
+        let mut spots = Vec::new();
         for &(v, px, py) in &peaks {
             if hfrs.len() >= 100 {
                 break;
@@ -417,9 +439,12 @@ impl Frame {
             // from that, so the bar is low.
             if hfr > 0.3 {
                 hfrs.push(hfr);
+                spots.push((cx, cy, sum));
             }
         }
         self.stars = hfrs.len();
+        spots.sort_by(|a: &(f64, f64, f64), b| b.2.total_cmp(&a.2));
+        self.spots = spots;
         if !hfrs.is_empty() {
             // On a raw colour sensor the grid is 2 pixels a step.
             let scale = if self.bayer.is_some() { 2.0 } else { 1.0 };
@@ -484,7 +509,11 @@ impl Frame {
 
     /// The facts line: size, depth, lowest, middle and highest value.
     pub fn facts(&self) -> String {
-        let depth = if self.bitpix < 0 { "float".to_string() } else { format!("{} bit", self.bitpix) };
+        let depth = match self.bitpix {
+            _ if self.combined > 1 => format!("{} stacked", self.combined),
+            b if b < 0 => "float".to_string(),
+            b => format!("{b} bit"),
+        };
         let colour = match (&self.bayer, self.planes) {
             (Some(p), _) => format!(" · colour {p}"),
             (None, 3) => " · colour".to_string(),

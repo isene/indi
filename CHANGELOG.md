@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0 (2026-12-01)
+
+- Live stacking: `k` takes pictures over and over and adds each one to a
+  stack, turned and moved so its stars sit on the first picture's stars.
+  The stack shows as it grows, with its count and total exposure; `s`
+  saves it as a FITS file of floats. A picture whose stars do not line
+  up (clouds, a bump) is left out and counted.
+- Tonight's plan: `P` has Claude pick the objects to stack tonight, in
+  order, each with its hours and an exposure. indi works out the dark,
+  the Moon and which Messier and Caldwell objects stand high; Enter on a
+  line sends the mount there and sets the exposure.
+
 ## 0.2.1 (2026-11-18)
 
 - Stars in front of a bright nebula measure as sharp as on a dark sky.

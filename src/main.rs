@@ -7,8 +7,10 @@
 
 mod camera;
 mod config;
+mod plan;
 mod proto;
 mod sky;
+mod stack;
 
 use camera::Frame;
 use config::Config;
@@ -49,6 +51,7 @@ Keys anywhere
   n            night colours (red on black)
   r            connect to the server again
   Ctrl+A       ask Claude about the device on screen
+  P            plan tonight with Claude: what to stack, when, how long
   ?            this help
   q            quit (a moving mount is stopped first)
 
@@ -66,8 +69,11 @@ Mount
 Camera
   Space takes a picture (or stops one), e sets the exposure time,
   + - double or halve it, l takes pictures over and over,
-  s saves the picture, a saves every picture, z shows the middle
-  pixel for pixel, t cools the sensor, g sets the gain, b the binning
+  k stacks them: each one is lined up on the first one's stars and
+  added in, so the faint parts come out (k again stops),
+  s saves the picture (or the stack), a saves every picture, z shows
+  the middle pixel for pixel, t cools the sensor, g sets the gain,
+  b the binning
 
 Settings are in ~/.indirc: night, lat and lon (for when the mount
 does not know its site), drivers, the focuser's saved positions,
@@ -104,7 +110,27 @@ enum Ev {
     El(u32, Element),
     /// A camera's picture, read in the thread: a big one takes a while.
     Frame(u32, String, Result<Frame, String>),
+    /// The stack after a picture, from the stacking thread: the stack's
+    /// number, the stack as a picture (or why the picture was left out),
+    /// the pictures added and left out, and the seconds in all.
+    Stacked(u32, Result<Frame, String>, usize, usize, f64),
+    /// Tonight's plan from Claude: a heading line and the steps.
+    Plan(Result<(String, Vec<plan::Step>), String>),
     Gone(u32, String),
+}
+
+/// A stack in the making. Lining a picture up and adding it takes a
+/// big sensor a second, so it is done in a thread of its own and the
+/// keys stay quick.
+struct Stacking {
+    id: u32,
+    dev: String,
+    /// Pictures go to the thread this way. None once stopped, which
+    /// ends the thread when it has added what it has.
+    jobs: Option<Sender<(Frame, f64)>>,
+    added: usize,
+    left_out: usize,
+    seconds: f64,
 }
 
 /// Where a picture is on screen and how it was drawn: when nothing in
@@ -134,6 +160,7 @@ enum View {
     Log,
     Help,
     Drivers,
+    Plan,
 }
 
 /// A line of the property list: a property's heading, or one of its
@@ -179,6 +206,12 @@ struct App {
     blobs: HashSet<String>,
     /// The camera taking pictures over and over.
     looping: Option<String>,
+    /// The camera whose pictures are stacked, or were last.
+    stack: Option<Stacking>,
+    /// Tonight's plan, while Claude makes it and after, and the step picked.
+    planning: bool,
+    plan: Option<Result<(String, Vec<plan::Step>), String>>,
+    plan_row: usize,
     /// Save every picture as it comes.
     autosave: bool,
     /// Show the middle of the picture pixel for pixel.
@@ -259,6 +292,16 @@ fn sparkline(v: &[f64]) -> String {
     let hi = v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let span = (hi - lo).max(0.5);
     v.iter().map(|x| BARS[(((x - lo) / span) * 7.0).round() as usize]).collect()
+}
+
+/// A length of time as "40 s", "12 min" or "1 h 05 min".
+fn duration(secs: f64) -> String {
+    let s = secs.round() as u64;
+    match s {
+        0..120 => format!("{s} s"),
+        120..3600 => format!("{} min", s / 60),
+        _ => format!("{} h {:02} min", s / 3600, s / 60 % 60),
+    }
 }
 
 fn is_local(addr: &str) -> bool {
@@ -371,6 +414,10 @@ impl App {
             frames: HashMap::new(),
             seq: 0,
             blobs: HashSet::new(),
+            stack: None,
+            planning: false,
+            plan: None,
+            plan_row: 0,
             looping: None,
             autosave: false,
             zoom: false,
@@ -422,6 +469,7 @@ impl App {
         self.seen = 0;
         self.blobs.clear();
         self.looping = None;
+        self.stack = None;
         let waker = self.wake.as_ref().map(|w| w.waker());
         match connect(&self.addr, self.gen, self.tx.clone(), waker) {
             Ok(s) => {
@@ -471,6 +519,28 @@ impl App {
                         self.looping = None;
                         self.say(&e, self.pal.alert);
                     }
+                }
+                true
+            }
+            Ev::Stacked(id, frame, added, left_out, seconds) => {
+                let Some(s) = self.stack.as_mut().filter(|s| s.id == id) else { return false };
+                (s.added, s.left_out, s.seconds) = (added, left_out, seconds);
+                let dev = s.dev.clone();
+                match frame {
+                    Ok(f) => {
+                        self.seq += 1;
+                        self.frames.insert(dev, (self.seq, f));
+                    }
+                    Err(e) => self.say(&e, self.pal.busy),
+                }
+                true
+            }
+            Ev::Plan(r) => {
+                self.planning = false;
+                self.plan = Some(r);
+                self.plan_row = 0;
+                if self.view != View::Plan {
+                    self.say("tonight's plan is ready: P shows it", self.pal.ok);
                 }
                 true
             }
@@ -659,6 +729,110 @@ impl App {
         true
     }
 
+    // ─────────────────────────── tonight's plan ──────────────────────
+
+    /// Have Claude plan the night, in a thread: it takes some seconds.
+    fn ask_plan(&mut self) {
+        if self.planning {
+            return;
+        }
+        let Some(site) = self.site() else {
+            return self.say("indi needs your site to plan: the mount's, or lat and lon in ~/.indirc", self.pal.alert);
+        };
+        let gear = self.gear();
+        let tx = self.tx.clone();
+        let waker = self.wake.as_ref().map(|w| w.waker());
+        self.planning = true;
+        std::thread::spawn(move || {
+            let _ = tx.send(Ev::Plan(plan::make(site, &gear)));
+            if let Some(w) = &waker {
+                w.wake();
+            }
+        });
+    }
+
+    /// The camera, the telescope and the mount, in a line for Claude.
+    fn gear(&self) -> String {
+        let devs = &self.model.devices;
+        let cam = devs.iter().find(|d| d.is_camera());
+        let sensor = cam.and_then(|d| d.prop("CCD_INFO")).and_then(|p| Some((p.num("CCD_MAX_X")?, p.num("CCD_MAX_Y")?, p.num("CCD_PIXEL_SIZE")?)));
+        let focal = devs
+            .iter()
+            .find_map(|d| d.prop("SCOPE_INFO").and_then(|p| p.num("FOCAL_LENGTH")).or_else(|| d.prop("TELESCOPE_INFO")?.num("TELESCOPE_FOCAL_LENGTH")))
+            .filter(|f| *f > 0.0);
+        let mut s = match (cam, sensor) {
+            (Some(d), Some((w, h, um))) => format!("camera {} with {w:.0} × {h:.0} pixels of {um:.2} µm", d.name),
+            (Some(d), None) => format!("camera {}, sensor size unknown", d.name),
+            (None, _) => "no camera connected".to_string(),
+        };
+        s.push_str(&match focal {
+            Some(f) => format!("; focal length {f:.0} mm"),
+            None => "; focal length unknown".to_string(),
+        });
+        if let (Some((w, h, um)), Some(f)) = (sensor, focal) {
+            let arcmin = |n: f64| (n * um / 1000.0 / f).to_degrees() * 60.0;
+            s.push_str(&format!("; field of view {:.0} × {:.0} arcminutes", arcmin(w), arcmin(h)));
+        }
+        s.push_str(&match devs.iter().find(|d| d.is_mount()) {
+            Some(m) => format!("; mount {}", m.name),
+            None => "; no mount connected".to_string(),
+        });
+        s
+    }
+
+    fn plan_lines(&self) -> Vec<String> {
+        let pal = &self.pal;
+        let mut out = vec![self.heading("Tonight")];
+        match &self.plan {
+            _ if self.planning => out.push(style::fg("   Claude is planning the night...", pal.busy)),
+            None => out.push(style::dim("   P asks Claude for a plan")),
+            Some(Err(e)) => out.push(style::fg(&format!("   {e}"), pal.alert)),
+            Some(Ok((head, steps))) => {
+                out.push(style::dim(&format!("   {head}")));
+                out.push(String::new());
+                for (i, s) in steps.iter().enumerate() {
+                    let mark = if i == self.plan_row { "→" } else { " " };
+                    let name = pad(&cut(&s.label, 30), 30);
+                    let name = if i == self.plan_row { style::bold(&name) } else { name };
+                    let secs = style::fg(&format!("{:>4} s", s.secs), pal.accent);
+                    out.push(format!(" {mark} {}–{}   {name} {secs}   {}", s.from, s.to, style::dim(&s.why)));
+                }
+            }
+        }
+        out
+    }
+
+    fn plan_key(&mut self, k: &str) -> bool {
+        let n = match &self.plan {
+            Some(Ok((_, steps))) => steps.len(),
+            _ => 0,
+        };
+        match k {
+            "UP" => self.plan_row = self.plan_row.saturating_sub(1),
+            "DOWN" => self.plan_row = (self.plan_row + 1).min(n.saturating_sub(1)),
+            "ENTER" => self.go_plan(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Send the mount to the step picked, and set its exposure.
+    fn go_plan(&mut self) {
+        let Some(Ok((_, steps))) = &self.plan else { return };
+        let Some(step) = steps.get(self.plan_row).cloned() else { return };
+        let Some(i) = self.model.devices.iter().position(|d| d.is_mount() && d.connected()) else {
+            return self.say(&format!("connect a mount to go to {}", step.label), self.pal.alert);
+        };
+        self.set_exposure(step.secs);
+        self.dev = i;
+        self.view = View::Device;
+        self.focus = Focus::Control;
+        match sky::find(&step.id, sky::now_jd(), self.site()) {
+            Ok(t) => self.aim(t, false),
+            Err(e) => self.say(&e, self.pal.alert),
+        }
+    }
+
     // ─────────────────────────── the lists ───────────────────────────
 
     fn groups(&self) -> Vec<String> {
@@ -729,6 +903,7 @@ impl App {
             View::Log => self.log_lines(),
             View::Help => self.help_lines(),
             View::Drivers => self.driver_lines(),
+            View::Plan => self.plan_lines(),
         };
         self.right.say(&body.join("\n"));
 
@@ -801,10 +976,20 @@ impl App {
                 self.focus_log.push((pos, h));
             }
         }
-        self.seq += 1;
-        self.frames.insert(dev.clone(), (self.seq, f));
+        // Each picture is saved as it came, also while stacking.
         if self.autosave {
-            self.save_frame(&dev);
+            let res = self.write_fits(&f, &dev);
+            self.saved(res);
+        }
+        let secs = f.exptime.unwrap_or(self.cfg.exposure);
+        match self.stack.as_ref().filter(|s| s.dev == dev).and_then(|s| s.jobs.as_ref()) {
+            Some(jobs) => {
+                let _ = jobs.send((f, secs));
+            }
+            None => {
+                self.seq += 1;
+                self.frames.insert(dev.clone(), (self.seq, f));
+            }
         }
         if self.looping.as_deref() == Some(dev.as_str()) {
             self.expose(&dev);
@@ -825,19 +1010,34 @@ impl App {
         self.device().and_then(|d| d.prop("CCD_EXPOSURE")).is_some_and(|p| p.state == "Busy")
     }
 
-    /// Save a camera's last picture as the FITS file it came as, named
-    /// by the target (or the camera) and the time it was taken.
+    /// Save a camera's last picture (or its stack).
     fn save_frame(&mut self, dev: &str) {
-        let Some((_, f)) = self.frames.get(dev) else {
-            return self.say("no picture yet; Space takes one", self.pal.grey);
+        let res = match self.frames.get(dev) {
+            Some((_, f)) => self.write_fits(f, dev),
+            None => return self.say("no picture yet; Space takes one", self.pal.grey),
         };
+        self.saved(res);
+    }
+
+    fn saved(&mut self, res: Result<std::path::PathBuf, String>) {
+        match res {
+            Ok(path) => self.say(&format!("saved {}", path.display()), self.pal.ok),
+            Err(e) => self.say(&e, self.pal.alert),
+        }
+    }
+
+    /// Write a picture as the FITS file it came as, named by the target
+    /// (or the camera), the time it was taken and, for a stack, how many
+    /// pictures are in it.
+    fn write_fits(&self, f: &Frame, dev: &str) -> Result<std::path::PathBuf, String> {
         let dir = self.cfg.pictures_dir();
         let stamp = f.date.clone().unwrap_or_else(|| {
             let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             secs.to_string()
         });
         let what = self.target.as_deref().unwrap_or(dev);
-        let base: String = format!("{what}_{stamp}")
+        let stack = if f.combined > 1 { format!("_stack{}", f.combined) } else { String::new() };
+        let base: String = format!("{what}_{stamp}{stack}")
             .chars()
             .map(|c| if c.is_alphanumeric() || c == '-' { c } else if c == ':' { '-' } else { '_' })
             .collect();
@@ -847,11 +1047,10 @@ impl App {
             path = dir.join(format!("{base}_{n}.fits"));
             n += 1;
         }
-        let res = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &f.bytes));
-        match res {
-            Ok(()) => self.say(&format!("saved {}", path.display()), self.pal.ok),
-            Err(e) => self.say(&format!("could not save in {}: {e}", dir.display()), self.pal.alert),
-        }
+        std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(&path, &f.bytes))
+            .map(|_| path)
+            .map_err(|e| format!("could not save in {}: {e}", dir.display()))
     }
 
     fn title(&self, t: &str, f: Focus) -> String {
@@ -869,10 +1068,11 @@ impl App {
     fn hints(&self) -> &'static str {
         match (self.view, self.focus) {
             (View::Drivers, _) => " ↑↓ driver · Space tick · Enter start the server · Esc back",
+            (View::Plan, _) => " ↑↓ object · Enter sends the mount there and sets the exposure · P plans again · Esc back",
             (View::Log | View::Help, _) => " Esc back · q quit",
             (_, Focus::Devices) => " ↑↓ device · Enter connect · Tab on · d drivers · n night · ? help · q quit",
             (_, Focus::Control) if self.is_camera() => {
-                " Space expose · e time · + - longer, shorter · l loop · s save · a save all · z zoom · t cool · g gain · b bin"
+                " Space expose · e time · + - longer, shorter · l loop · k stack · s save · a save all · z zoom · t cool · g gain · b bin"
             }
             (_, Focus::Control) if self.is_mount() => {
                 " hold ↑↓←→ move · Space stop · g go to · s sky · y sync · + - speed · t track · p park"
@@ -1045,14 +1245,17 @@ impl App {
             l.push_str(&style::fg("   the exposure failed", pal.alert));
         }
         let mut modes = Vec::new();
-        if self.looping.as_deref() == Some(d.name.as_str()) {
-            modes.push("over and over");
+        if let Some(st) = self.stack.as_ref().filter(|_| self.stacking(&d.name)) {
+            let out = if st.left_out > 0 { format!(", {} left out", st.left_out) } else { String::new() };
+            modes.push(format!("stacking {} pictures, {}{out}", st.added, duration(st.seconds)));
+        } else if self.looping.as_deref() == Some(d.name.as_str()) {
+            modes.push("over and over".into());
         }
         if self.autosave {
-            modes.push("saving each picture");
+            modes.push("saving each picture".into());
         }
         if self.zoom {
-            modes.push("middle, pixel for pixel");
+            modes.push("middle, pixel for pixel".into());
         }
         if !modes.is_empty() {
             l.push_str(&style::fg(&format!("   {}", modes.join(" · ")), pal.accent));
@@ -1185,6 +1388,9 @@ impl App {
         if self.view == View::Drivers && self.driver_key(k) {
             return false;
         }
+        if self.view == View::Plan && self.plan_key(k) {
+            return false;
+        }
         match k {
             "q" | "Q" => {
                 self.quit();
@@ -1205,6 +1411,13 @@ impl App {
             "/" => self.find(),
             "W" => self.save_driver_settings(),
             "C-A" => self.claude(),
+            "P" if self.view == View::Plan => self.ask_plan(),
+            "P" => {
+                self.view = View::Plan;
+                if self.plan.is_none() {
+                    self.ask_plan();
+                }
+            }
             _ => match self.focus {
                 Focus::Devices => self.device_key(k),
                 Focus::Control if self.is_camera() => self.camera_key(k),
@@ -1310,6 +1523,9 @@ impl App {
             if let Some((_, f)) = self.frames.get(&d.name) {
                 let hfr = f.hfr.map(|h| format!(", median HFR {h:.2} px")).unwrap_or_default();
                 s.push_str(&format!("Last picture: {}; {} stars found{hfr}\n", f.facts(), f.stars));
+                if let Some(st) = self.stack.as_ref().filter(|_| self.stacking(&d.name)) {
+                    s.push_str(&format!("Stacking now: {} pictures added, {} left out, {} s in all\n", st.added, st.left_out, st.seconds));
+                }
             }
             for p in &d.props {
                 s.push_str(&format!("\n[{}] {} ({}) state {}, {}\n", p.group, p.label, p.name, p.state, p.perm));
@@ -1446,6 +1662,7 @@ impl App {
         match k {
             " " if self.exposing() => {
                 self.looping = None;
+                self.stop_stack();
                 self.pick("CCD_ABORT_EXPOSURE", "ABORT");
                 self.say("stopped the exposure", self.pal.busy);
             }
@@ -1469,6 +1686,22 @@ impl App {
                 if !self.exposing() {
                     self.expose(&dev);
                 }
+            }
+            "k" if self.stacking(&dev) => {
+                self.stop_stack();
+                self.looping = None;
+                if self.exposing() {
+                    self.pick("CCD_ABORT_EXPOSURE", "ABORT");
+                }
+                self.say("stopped stacking; s saves the stack", self.pal.ok);
+            }
+            "k" => {
+                self.start_stack(dev.clone());
+                self.looping = Some(dev.clone());
+                if !self.exposing() {
+                    self.expose(&dev);
+                }
+                self.say("stacking: each picture is lined up on the first one's stars and added; k stops", self.pal.ok);
             }
             "s" => self.save_frame(&dev),
             "a" => {
@@ -1513,6 +1746,38 @@ impl App {
                 self.set("CCD_BINNING", vec![("HOR_BIN".into(), to.to_string()), ("VER_BIN".into(), to.to_string())]);
             }
             _ => {}
+        }
+    }
+
+    fn stacking(&self, dev: &str) -> bool {
+        self.stack.as_ref().is_some_and(|s| s.dev == dev && s.jobs.is_some())
+    }
+
+    /// Start a new stack of a camera's pictures, with its own thread.
+    fn start_stack(&mut self, dev: String) {
+        let id = self.stack.as_ref().map_or(1, |s| s.id + 1);
+        let (jobs, rx) = channel::<(Frame, f64)>();
+        let tx = self.tx.clone();
+        let waker = self.wake.as_ref().map(|w| w.waker());
+        std::thread::spawn(move || {
+            let mut st = stack::Stack::new();
+            for (f, secs) in rx {
+                let frame = st.add(&f, secs).and_then(|()| st.frame());
+                if tx.send(Ev::Stacked(id, frame, st.added, st.left_out, st.seconds)).is_err() {
+                    return;
+                }
+                if let Some(w) = &waker {
+                    w.wake();
+                }
+            }
+        });
+        self.stack = Some(Stacking { id, dev, jobs: Some(jobs), added: 0, left_out: 0, seconds: 0.0 });
+    }
+
+    /// Stop adding pictures; the stack stays on screen.
+    fn stop_stack(&mut self) {
+        if let Some(s) = self.stack.as_mut() {
+            s.jobs = None;
         }
     }
 

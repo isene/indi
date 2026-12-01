@@ -28,6 +28,14 @@ device it has.
   It is stretched so the faint sky shows, and in colour from a colour
   sensor. indi counts the stars and measures how sharp they are (HFR).
   It takes pictures over and over, zooms to pixel size and saves FITS.
+- **Live stacking**: each new picture is turned and moved so its stars
+  sit on the first picture's stars, then added in. The noise falls with
+  every picture and the faint parts of a galaxy come out, live on
+  screen. A picture of clouds is left out.
+- **Tonight's plan**: indi works out when it is dark and which Messier
+  and Caldwell objects stand high tonight. Claude picks the ones that
+  fit your camera and telescope, puts them in order through the night
+  and gives each an exposure. Enter sends the mount to one.
 - **Drivers**: tick them in a list and indi starts the server, and again
   next time. It also reaches a server on another machine, such as a
   Raspberry Pi at the telescope.
@@ -92,6 +100,7 @@ package `indi-bin`.
 | n | Switches the night colours on or off |
 | r | Connects to the server again |
 | Ctrl+A | Asks Claude about the device on screen |
+| P | Plans tonight with Claude; P again makes a new plan |
 | ? | Shows the help |
 | q | Quits; a mount that is moving is stopped first |
 
@@ -132,6 +141,7 @@ In the camera's control block:
 | e | Sets the exposure time in seconds |
 | + - | Doubles or halves the exposure time |
 | l | Takes pictures over and over; l again stops after this one |
+| k | Stacks the pictures as they come; k again stops |
 | z | Shows the middle of the picture pixel for pixel, for focusing |
 | s | Saves the picture as the FITS file the camera sent |
 | a | Saves every picture as it comes |
@@ -143,6 +153,19 @@ Pictures are saved in `~/Pictures/indi`, named by the mount's target (or
 the camera) and the time: `M42_Orion_Nebula_2026-11-18T21-30-05.fits`.
 indi reads FITS pictures; a camera set to compress them shows a note
 instead.
+
+A stack is saved with the number of pictures in its name
+(`..._stack40.fits`), in floating point numbers so nothing of the
+stacking is lost. A colour sensor's stack is in colour at half the
+size: each square of four pixels is one point.
+
+## Tonight's plan
+
+`P` shows tonight's plan, one object a line, with its hours, its exposure
+and Claude's reason. Enter on a line sends the mount there and sets the
+exposure. indi needs your site (from the mount, or `lat` and `lon` in
+`~/.indirc`) and `claude` on the PATH. It tells Claude the field of view
+when the camera gives its sensor size and a driver its focal length.
 
 ## Settings
 
@@ -184,6 +207,10 @@ The server sends a camera's pictures only after the first exposure from
 indi, and a picture is drawn again only when it, its place or its
 colours change. A 26-megapixel picture takes about a fifth of a second
 to read, measure and draw.
+
+Stacking a picture runs in a thread of its own, so the keys stay quick:
+about 70 ms to line up and add a 1.2-megapixel picture. The plan is made
+in a thread too, while Claude thinks.
 
 ## License
 

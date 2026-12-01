@@ -1,6 +1,6 @@
 [package]
 name = "indi"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 authors = ["Geir Isene <g@isene.com>"]
 description = "Telescope gear through an INDI server, in the terminal: a focuser, a mount and every property their drivers have"
